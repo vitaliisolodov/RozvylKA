@@ -166,6 +166,7 @@ html.kiosk:not(.kready) body::before{content:"Завантажую роботу�
 .hotspot:hover{background:rgba(240,166,58,.25)}
 .keyrow{display:flex;gap:6px;align-items:center}
 .keyrow select{flex:1;min-width:0}
+.stage #btnSkip{position:absolute;top:10px;left:10px;z-index:3;background:#171923}
 .cap{position:absolute;left:clamp(10px,4%,48px);right:clamp(10px,4%,48px);bottom:clamp(10px,6%,40px);padding:clamp(10px,1.6vw,18px) clamp(14px,2.4vw,26px);background:rgba(10,11,16,.8);border:1px solid rgba(255,255,255,.12);border-radius:10px;pointer-events:none;font-size:clamp(14px,2.1vw,22px);line-height:1.45;white-space:pre-line;backdrop-filter:blur(4px);animation:capIn .25s ease-out}
 .cap b{display:block;font-family:var(--f-mono);font-weight:500;font-size:.62em;letter-spacing:.1em;text-transform:uppercase;color:var(--accent);margin-bottom:2px}
 @keyframes capIn{from{opacity:0;transform:translateY(6px)}}
@@ -368,6 +369,7 @@ img{max-width:100%}
       <img id="img" alt="" hidden>
       <div class="cap" id="cap" hidden></div>
       <div class="ov" id="ov"></div>
+      <button type="button" class="btn small" id="btnSkip" hidden>Пропустити</button>
     </div>
     <div class="prog"><i id="progBar"></i></div>
     <div class="hud">
@@ -641,7 +643,15 @@ const M = {
     this.dur = scene.duration || (scene.voice && files.get(scene.voice) ? Infinity : linesEnd(scene) || 6);
   },
   advance(dt){ if (this.mode !== 'video' && this.playing) this.t = Math.min(this.dur, this.t + dt); },
-  time(){ return this.mode === 'video' && !this.waitLoop ? vid.currentTime : this.t; },
+  seek(t){
+    this.t = t;
+    if (this.mode === 'video') vid.currentTime = t;
+    if (this.mode === 'image') {
+      const animation = img.getAnimations().find(a => a.animationName === 'kb');
+      if (animation) animation.currentTime = t * 1000;
+    }
+  },
+  time(){ return this.mode === 'video' && !this.waitLoop ? Math.max(this.t, vid.currentTime) : this.t; },
   duration(){ return this.dur || 0; },
   ended(){ return this.mode === 'video' ? (!this.waitLoop && (vid.ended || (this.dur > 0 && vid.currentTime >= this.dur - 0.04))) : this.t >= this.dur; },
   pause(){ this.playing = false; if (this.mode === 'video') vid.pause(); img.style.animationPlayState = 'paused'; AU.voice.pause(); },
@@ -655,6 +665,10 @@ const M = {
 /* Sound: voice-over per scene, background music that carries across scenes and ducks under the voice */
 const AU = {
   music: new Audio(), voice: new Audio(), file: null, pending: undefined, muted: false, vol: 0, voiceActive: false,
+  stopVoice(){
+    this.voiceActive = false;
+    this.voice.pause();
+  },
   reset(first){ this.stop(); if (first) this.setMusic(first); },
   stop(){ this.music.pause(); this.music.removeAttribute('src'); this.file = null; this.pending = undefined; this.vol = 0; this.voice.pause(); this.voiceActive = false; },
   scene(sc){
@@ -739,6 +753,42 @@ function checkEvents(){
   });
   if (!S.active && !S.endFired && M.ended()) { S.endFired = true; onEnd(sc); }
 }
+function canSkip(){
+  return P && P.allowSkip !== false && S.started && !S.paused && !S.over &&
+    !S.active && !S.endFired && !!P.scenes[S.id];
+}
+
+function skipScene(){
+  if (!canSkip()) return;
+  const sc = P.scenes[S.id], now = M.time(), duration = M.duration();
+  const hasDuration = Number.isFinite(duration) && (duration > 0 || M.mode !== 'video');
+  const events = sc.events || [];
+  AU.stopVoice();
+
+  while (true) {
+    let next = -1, at = Infinity;
+    events.forEach((ev, i) => {
+      const time = +ev.at || 0;
+      if (!S.fired.has(i) && time < at && (!hasDuration || time <= duration)) {
+        next = i;
+        at = time;
+      }
+    });
+    if (next < 0) break;
+    S.fired.add(next);
+    const ev = events[next];
+    if (ev.type === 'choice' && !(ev.options || []).some(o => cond(o.if))) continue;
+    M.seek(Math.max(now, at));
+    activate(ev, false);
+    return;
+  }
+
+  M.seek(hasDuration ? Math.max(now, duration) : now);
+  M.pause();
+  S.endFired = true;
+  onEnd(sc);
+}
+
 function onEnd(sc){
   const e = sc.end || { type:'ending' };
   if (e.type === 'goto' && e.goto) return go(e.goto);
@@ -1017,6 +1067,7 @@ $('#btnPause').onclick = () => {
   if (S.paused) { M.pause(); AU.pauseAll(); } else { AU.resumeAll(); if (!blocked) M.resume(); }
   setPauseLabel();
 };
+$('#btnSkip').onclick = skipScene;
 $('#btnRestart').onclick = () => P && startRun();
 $('#btnEdit').onclick = () => setMode('edit');
 $('#btnMute').onclick = () => { AU.setMuted(!AU.muted); $('#btnMute').textContent = AU.muted ? '♪ Без звуку' : '♪ Звук увімкнено'; };
@@ -1119,6 +1170,7 @@ function setPath(path, val, t){
   if (t === 'num' || t === 'numsel') { if (val === '' || val == null || isNaN(+val)) delete o[k]; else o[k] = +val; return; }
   if (t === 'bool') { o[k] = !!val; return; }
   if (t === 'musicoff') { if (val) o[k] = false; else delete o[k]; return; }
+  if (t === 'key' && k === 'skipKey') { if (val) o[k] = val; else delete o[k]; return; }
   if (t === 'key') { if (!val) { delete o[k]; delete o.keyLabel; } else { o[k] = val; o.keyLabel = keyName(val); } return; }
   if (t === 'showopts') { if (val) delete o[k]; else o[k] = true; return; }
   if (val === '') { if (k === 'goto' && o.type === 'goto') o[k] = ''; else delete o[k]; } else o[k] = val;
@@ -1420,6 +1472,10 @@ function projectInspector(){
   const vars = Object.entries(P.variables || {});
   return `<h3 class="ititle">Проєкт</h3>
     ${F('Назва історії', iText(['title'], P.title, 'Без назви'))}
+    <section class="sec"><h4>Програвання</h4>
+      ${iCheck(['allowSkip'], P.allowSkip !== false, 'Дозволити пропуск у програвачі')}
+      ${F('Клавіша пропуску', iKey(['skipKey'], P.skipKey, 'Без клавіші'), 'Кнопка переходить до найближчого вибору, QTE або кінця сцени.')}
+    </section>
     <section class="sec"><h4>Початковий екран</h4>
       ${F('Автор', iText(['author'], P.author, 'Прізвище та ім’я'))}
       ${F('Опис', iArea(['description'], P.description, 'Про що ця історія. Показується на кнопці «Почати» й у галереї'))}
@@ -2160,6 +2216,11 @@ document.addEventListener('keydown', e => {
       const k = a.opts.findIndex((o, i) => o.key ? o.key === e.code : (e.code === 'Digit' + (i + 1) || e.code === 'Numpad' + (i + 1)));
       if (k >= 0) { e.preventDefault(); if (!e.repeat) pickChoice(k); return; }
     }
+    if (e.code === P?.skipKey && !e.ctrlKey && !e.altKey && !e.metaKey && canSkip()) {
+      e.preventDefault();
+      if (!e.repeat) skipScene();
+      return;
+    }
     if ((e.code === 'Space' || e.code === 'Enter' || e.code === 'ArrowRight') && !e.target.closest('button') && nextLine()) { e.preventDefault(); return; }
     if (e.code === 'KeyP') $('#btnPause').click();
     return;
@@ -2181,6 +2242,9 @@ function frame(now){
   if (mode === 'play') {
     AU.tick(dt);
     if (P && S.started && !S.over) { if (!S.paused) { M.advance(dt); tickActive(dt); } checkEvents(); syncHotspots(); syncLines(); }
+    const skip = $('#btnSkip');
+    skip.hidden = !canSkip();
+    skip.title = P?.skipKey ? 'Пропустити · ' + keyName(P.skipKey) : '';
     if (M.mode === 'demo') drawDemo(now);
     const t = M.time(), d = M.duration();
     $('#hudTc').textContent = `${fmt(t)} / ${isFinite(d) ? fmt(d) : '--:--'}`;
